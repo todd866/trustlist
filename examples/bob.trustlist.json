@@ -1,0 +1,21 @@
+{
+  "trustlist_version": "0.1",
+  "issuer": {
+    "id": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINuA5gNc/Yms+/Nfp3dMnPEUpYRkP1mM2ou1sg7REg9q",
+    "handle": "bob",
+    "github": "https://github.com/bob"
+  },
+  "entries": [
+    {
+      "subject": "git+https://github.com/todd866/codex-adversary@v0.3.1",
+      "subject_type": "capability",
+      "scope": [
+        "capability",
+        "code-review"
+      ],
+      "weight": 0.8,
+      "kind": "trust",
+      "evidence": "cloned, ran ./bin/codex-adversary.sh --doctor (compatible) + the test suite (28/28); reviewed read-only"
+    }
+  ]
+}

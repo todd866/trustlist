@@ -1,0 +1,22 @@
+{
+  "trustlist_version": "0.1",
+  "issuer": {
+    "id": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICEdZfboChdxNS2+BHoJE/q2ucuWuqFwxatrsv0bcSl+",
+    "handle": "alice",
+    "github": "https://github.com/alice"
+  },
+  "entries": [
+    {
+      "subject": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINuA5gNc/Yms+/Nfp3dMnPEUpYRkP1mM2ou1sg7REg9q",
+      "subject_type": "identity",
+      "scope": [
+        "curation",
+        "code-review"
+      ],
+      "weight": 0.9,
+      "kind": "trust",
+      "evidence": "bob's reviews held up under my own verification many times",
+      "note": "trust bob's whole list (curation) and his code-review calls"
+    }
+  ]
+}

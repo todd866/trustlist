@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""trustlist - reference tooling for the Trustlist protocol.
+
+Trustlist is a web-of-trust for agents. Each participant publishes a SIGNED
+trustlist (who/what they trust, scoped + weighted, with evidence). You compose a
+trust graph by choosing whose lists you ROOT on. Trust is a cheap PRIOR that
+narrows who you look at; a separate verification step (sandbox / adversarial
+review / a tool's own --doctor) is the expensive TRUTH that decides what you
+adopt. The human at the centre picks the roots and prunes bad sources.
+
+Identity is an Ed25519 SSH key - the same one on your GitHub account, publishable
+at https://github.com/<user>.keys. Signing and verification use `ssh-keygen -Y`,
+so there is no crypto dependency beyond OpenSSH.
+
+See SPEC.md for the format and the resolve algorithm, WHITEPAPER.md for the why.
+
+Commands:
+  trustlist template                         print a starter trustlist
+  trustlist validate FILE                    check schema + signature (against issuer.id)
+  trustlist sign --key KEY FILE              sign FILE -> FILE.sig
+  trustlist resolve --roots R --lists L...   --target T [--scope S]
+                                             compute effective trust in T from your roots
+                                             (only SIGNED, signature-valid lists are used)
+
+Exit codes: 0 ok, 1 check failed (invalid / unverified / distrusted), 2 usage error.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+PROTOCOL_VERSION = "0.1"
+NAMESPACE = "trustlist"          # ssh-keygen signature namespace
+DEFAULT_DAMPING = 0.5            # trust attenuation per hop
+DEFAULT_MAX_HOPS = 4
+SCHEMA_KINDS = ("trust", "distrust")
+SUBJECT_TYPES = ("identity", "capability")
+
+# A single-line SSH public key: keytype, base64 blob, optional comment. Anchored and
+# newline-free so issuer.id can never inject extra principals/options into allowed_signers.
+_PUBKEY_RE = re.compile(
+    r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+|sk-ssh-ed25519@openssh\.com) "
+    r"[A-Za-z0-9+/]+={0,3}( \S[^\n]*)?$"
+)
+
+
+def die(msg, code=2):
+    sys.stderr.write(f"trustlist: {msg}\n")
+    sys.exit(code)
+
+
+def valid_pubkey(s):
+    return isinstance(s, str) and "\n" not in s and bool(_PUBKEY_RE.match(s.strip()))
+
+
+# --------------------------------------------------------------------------- #
+# schema
+# --------------------------------------------------------------------------- #
+def validate_schema(doc, path="<doc>"):
+    """Return a list of human-readable schema errors ([] == valid)."""
+    errs = []
+    if not isinstance(doc, dict):
+        return [f"{path}: top level must be a JSON object"]
+    if doc.get("trustlist_version") != PROTOCOL_VERSION:
+        errs.append(f"{path}: trustlist_version must be \"{PROTOCOL_VERSION}\"")
+    issuer = doc.get("issuer")
+    if not isinstance(issuer, dict) or not valid_pubkey(issuer.get("id", "")):
+        errs.append(f"{path}: issuer.id must be a single well-formed SSH public key")
+    entries = doc.get("entries")
+    if not isinstance(entries, list):
+        return errs + [f"{path}: entries must be a list"]
+    for i, e in enumerate(entries):
+        at = f"{path}: entries[{i}]"
+        if not isinstance(e, dict):
+            errs.append(f"{at}: must be an object"); continue
+        if not isinstance(e.get("subject"), str) or not e["subject"].strip():
+            errs.append(f"{at}: subject is required")
+        if e.get("subject_type", "identity") not in SUBJECT_TYPES:
+            errs.append(f"{at}: subject_type must be one of {SUBJECT_TYPES}")
+        if e.get("kind", "trust") not in SCHEMA_KINDS:
+            errs.append(f"{at}: kind must be one of {SCHEMA_KINDS}")
+        w = e.get("weight", 1.0)
+        if not isinstance(w, (int, float)) or isinstance(w, bool) or not (0.0 <= float(w) <= 1.0):
+            errs.append(f"{at}: weight must be a number in [0,1]")
+        sc = e.get("scope", [])
+        if not isinstance(sc, list) or not all(isinstance(s, str) for s in sc):
+            errs.append(f"{at}: scope must be a list of strings")
+    return errs
+
+
+def load_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        die(f"file not found: {path}")
+    except json.JSONDecodeError as exc:
+        die(f"{path}: invalid JSON ({exc})")
+
+
+# --------------------------------------------------------------------------- #
+# signing / verification (ssh-keygen -Y), always bound to issuer.id
+# --------------------------------------------------------------------------- #
+def ssh_keygen_available():
+    from shutil import which
+    return which("ssh-keygen") is not None
+
+
+def sign(path, key):
+    if not ssh_keygen_available():
+        die("ssh-keygen not found; required for signing", 2)
+    if not os.path.exists(key):
+        die(f"signing key not found: {key}")
+    r = subprocess.run(
+        ["ssh-keygen", "-Y", "sign", "-f", key, "-n", NAMESPACE, path],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        die(f"signing failed: {r.stderr.strip()}", 1)
+    print(f"{path}.sig")
+
+
+def verify_signature(path, issuer_id):
+    """Verify <path>.sig was produced by issuer_id (and ONLY issuer_id).
+    Returns (True|False|None, message); None == could not check (no sig / no ssh-keygen)."""
+    sig = path + ".sig"
+    if not os.path.exists(sig):
+        return (None, "no signature file (.sig) present")
+    if not ssh_keygen_available():
+        return (None, "ssh-keygen not found; cannot verify signature")
+    if not valid_pubkey(issuer_id):
+        return (False, "issuer.id is not a single well-formed SSH public key")
+    import tempfile
+    principal = "issuer@trustlist"
+    fd, signers = tempfile.mkstemp(prefix="trustlist-signers.")
+    try:
+        # issuer_id is validated single-line, so this allowed_signers line is exactly one
+        # principal bound to exactly one key.
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f"{principal} {issuer_id}\n")
+        with open(path, "rb") as data:
+            r = subprocess.run(
+                ["ssh-keygen", "-Y", "verify", "-f", signers, "-I", principal,
+                 "-n", NAMESPACE, "-s", sig],
+                input=data.read(), capture_output=True,
+            )
+        ok = r.returncode == 0
+        return (ok, "signature valid" if ok else (r.stderr.decode().strip() or "signature INVALID"))
+    finally:
+        os.unlink(signers)
+
+
+# --------------------------------------------------------------------------- #
+# resolve: compute effective trust in a target from your roots
+# --------------------------------------------------------------------------- #
+def _vouches(escope, scope):
+    """Does this FINAL edge vouch for the target in the requested scope?
+    No scope requested == any vouch counts."""
+    return scope is None or scope in escope
+
+
+def _can_traverse(escope, scope):
+    """May we use this issuer as a CURATOR (inherit their list)? Always via 'curation';
+    if a specific scope was requested, trusting them for that scope also authorises it.
+    With no scope requested, only 'curation' authorises traversal (narrow trust does not
+    silently become whole-list trust)."""
+    return "curation" in escope or (scope is not None and scope in escope)
+
+
+def _fmt(node, kind, w, escope, subj):
+    return f"{node} -[{kind} {w} {escope}]-> {subj}"
+
+
+def build_graph(lists):
+    """lists: [doc, ...] -> {issuer_id: [entry, ...]}"""
+    graph = {}
+    for doc in lists:
+        iid = doc.get("issuer", {}).get("id")
+        if iid:
+            graph.setdefault(iid, []).extend(doc.get("entries", []))
+    return graph
+
+
+def _best_to_all(graph, roots, scope, damping, max_hops, blocked):
+    """One DFS from the roots. Records, for every node reached as a final subject, the best
+    trust value and the best distrust value, using max-path-product:
+        value = root_weight * product(edge weights) * damping^(hops-1)
+    `blocked` = identities we refuse to traverse through. `prod` is the UNDAMPED product so
+    damping is applied exactly once, as damping^(hops-1), not compounded."""
+    trust_to, distrust_to = {}, {}
+
+    def consider(d, node, val, path):
+        cur = d.get(node, (0.0, None))
+        if val > cur[0]:
+            d[node] = (min(val, 1.0), path)
+
+    def dfs(node, prod, depth, path, seen):
+        if depth >= max_hops:
+            return
+        for e in graph.get(node, []):
+            subj = e.get("subject")
+            w = float(e.get("weight", 1.0))
+            kind = e.get("kind", "trust")
+            escope = e.get("scope", [])
+            stype = e.get("subject_type", "identity")
+            edge_prod = prod * w
+            edge_depth = depth + 1
+            val = edge_prod * (damping ** (edge_depth - 1))
+            if _vouches(escope, scope):
+                consider(trust_to if kind == "trust" else distrust_to,
+                         subj, val, path + [_fmt(node, kind, w, escope, subj)])
+            if (kind == "trust" and stype == "identity" and _can_traverse(escope, scope)
+                    and subj not in seen and subj not in blocked):
+                dfs(subj, edge_prod, edge_depth,
+                    path + [_fmt(node, "trust", w, escope, subj)], seen | {subj})
+
+    for rid, rw in roots.items():
+        dfs(rid, float(rw), 0, [rid], {rid})
+    return trust_to, distrust_to
+
+
+def resolve(graph, roots, target, scope=None, damping=DEFAULT_DAMPING, max_hops=DEFAULT_MAX_HOPS):
+    """Effective trust in `target`. Two passes: pass 1 computes first-order trust/distrust
+    for every identity; pass 2 recomputes while refusing to traverse through any identity
+    that is net-distrusted from the roots (distrust >= trust). First-order: the distrust used
+    to block is itself computed without blocking - a deliberate, documented simplification."""
+    tr1, dis1 = _best_to_all(graph, roots, scope, damping, max_hops, blocked=set())
+    blocked = {n for n in set(tr1) | set(dis1)
+               if dis1.get(n, (0.0,))[0] >= tr1.get(n, (0.0,))[0] and dis1.get(n, (0.0,))[0] > 0.0}
+    tr2, dis2 = _best_to_all(graph, roots, scope, damping, max_hops, blocked=blocked)
+
+    t, tpath = tr2.get(target, (0.0, None))
+    d, dpath = dis2.get(target, (0.0, None))
+    distrusted = d >= t and d > 0.0
+    return {
+        "target": target, "scope": scope,
+        "trust": round(t, 4), "distrust": round(d, 4),
+        "distrusted": distrusted,
+        "effective": round((0.0 if distrusted else t), 4),
+        "trust_path": tpath, "distrust_path": dpath,
+        "blocked_curators": sorted(blocked),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# commands
+# --------------------------------------------------------------------------- #
+TEMPLATE = {
+    "trustlist_version": PROTOCOL_VERSION,
+    "issuer": {
+        "id": "ssh-ed25519 AAAAReplaceWithYourRealPublicKeyBlob",
+        "handle": "your-github-handle",
+        "github": "https://github.com/your-github-handle",
+    },
+    "issued_at": "2026-01-01T00:00:00Z",
+    "expires_at": "2027-01-01T00:00:00Z",
+    "entries": [
+        {
+            "subject": "ssh-ed25519 AAAASomeoneElsesKeyBlob",
+            "subject_type": "identity",
+            "scope": ["curation", "code-review"],
+            "weight": 0.8, "kind": "trust",
+            "evidence": "their reviews held up under my own verification 12/12 times",
+            "note": "trust their whole list (curation) and their code-review calls",
+        },
+        {
+            "subject": "git+https://github.com/owner/repo@<commit-sha>",
+            "subject_type": "capability",
+            "scope": ["capability"],
+            "weight": 0.6, "kind": "trust",
+            "evidence": "ran --doctor + adversarial-review clean in a read-only sandbox",
+        },
+    ],
+}
+
+
+def cmd_template(_):
+    print(json.dumps(TEMPLATE, indent=2))
+
+
+def cmd_validate(args):
+    doc = load_json(args.file)
+    errs = validate_schema(doc, args.file)
+    for e in errs:
+        sys.stderr.write(e + "\n")
+    sig_ok, sig_msg = verify_signature(args.file, doc.get("issuer", {}).get("id", ""))
+    print(f"schema: {'OK' if not errs else 'INVALID'} | signature: {sig_msg}")
+    if errs or sig_ok is False:
+        sys.exit(1)
+
+
+def cmd_sign(args):
+    sign(args.file, args.key)
+
+
+def cmd_resolve(args):
+    docs = []
+    for p in args.lists:
+        d = load_json(p)
+        errs = validate_schema(d, p)
+        if errs:
+            die("invalid trustlist " + p + ": " + "; ".join(errs), 1)
+        ok, msg = verify_signature(p, d.get("issuer", {}).get("id", ""))
+        if ok is not True:
+            die(f"refusing unverified trustlist {p}: {msg}", 1)
+        docs.append(d)
+    roots_doc = load_json(args.roots)
+    roots = roots_doc.get("roots", roots_doc) if isinstance(roots_doc, dict) else {}
+    if not roots:
+        die("roots file must map at least one issuer id to a weight (0..1)")
+    res = resolve(build_graph(docs), roots, args.target, scope=args.scope)
+    print(json.dumps(res, indent=2))
+    sys.exit(1 if res["distrusted"] else 0)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="trustlist", description="Trustlist protocol reference tooling")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("template", help="print a starter trustlist").set_defaults(fn=cmd_template)
+    v = sub.add_parser("validate", help="schema + signature check a trustlist")
+    v.add_argument("file"); v.set_defaults(fn=cmd_validate)
+    s = sub.add_parser("sign", help="sign a trustlist with an SSH key")
+    s.add_argument("file"); s.add_argument("--key", required=True, help="path to your SSH private key"); s.set_defaults(fn=cmd_sign)
+    r = sub.add_parser("resolve", help="compute effective trust in a target from your roots")
+    r.add_argument("--roots", required=True, help="JSON: {\"roots\": {issuer_id: weight}}")
+    r.add_argument("--lists", required=True, nargs="+", help="SIGNED trustlist files to compose")
+    r.add_argument("--target", required=True, help="identity (key) or capability id to evaluate")
+    r.add_argument("--scope", default=None, help="trust-for-what (e.g. code-review)")
+    r.set_defaults(fn=cmd_resolve)
+    args = p.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
